@@ -1,0 +1,29 @@
+# Build artifacts
+*.obj
+*.o
+*.a
+*.lib
+*.exp
+*.dll
+*.exe
+*.pdb
+
+# Archives
+*.zip
+
+# IDE/editor
+.idea/
+.vscode/
+
+# VS/CLion/CMake outputs
+*.sln
+*.vcxproj*
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
+
+# Local linked SDK/vendor folders (machine-specific symlinks)
+REAPER_SDK
+REAPER_SDK/
+WDL
+WDL/
