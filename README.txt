@@ -8,18 +8,34 @@ What it can do now
 - Opens a helper window that lists visible REAPER process windows (title, class, HWND).
 - Highlights selected window with a persistent 5px pink overlay border.
 - Double-clicking a list item opens a Style Inspector window.
-- Inspector shows best-effort style diagnostics (styles, class brush, system/DWM colors, font, geometry, button child info).
+- Inspector report includes:
+  - Top-level window details (styles, geometry, font, class/DWM/system color hints)
+  - Button children summary
+  - Detailed child control list (HWND, control ID, class, role, text, styles, font)
+  - PaintHints and ColorRoute fields to show likely paint/theming path per control
+  - Targetable Color Groups summary for practical channel mapping
 - Inspector supports temporary preview colors (session only):
   - Window BG/Text
   - Button BG/Text
   - Edit BG/Text
   - List BG/Text
+  - Static Text
+  - Check/Radio Text
+  - Group Box Text
 - Preview can be applied and cleared per selected target window.
+- Pane-specific targeting is implemented for complex dialogs (ex: REAPER Preferences):
+  - Left navigation pane (SysTreeView32) recolored via common-control messages.
+  - Nested child dialog panes (#32770 hosts) are previewed recursively.
+- Windows theme helpers are available in Inspector:
+  - Use Windows Dark: reads AppsUseLightTheme registry value and applies mapped palette.
+  - Toggle Titlebar Dark: toggles DWM immersive dark titlebar on target top-level window.
 
-NEXT STEPS (WDL for persistence)
-- Use WDL file/string helpers (WDL/filewrite.h, WDL/fileread.h, WDL/wdlstring.h) to save/load profiles.
-- Store profiles by stable window signature (class + owner class + normalized title pattern).
-- Serialize color sets in a small text config (WDL/lineparse.h) or JSON (WDL/jsonparse.h).
-- On extension load: read profiles and keep them in memory.
-- On window list/selection: auto-match signature and offer "Apply Saved Style".
-- Add explicit actions: Save Profile, Update Profile, Delete Profile, Export/Import.
+Current limitations
+- This is a preview layer only; values are not persisted yet.
+- Themed push buttons and some combo parts may ignore WM_CTLCOLOR-based colors.
+- Some REAPER controls are owner/custom-drawn and may need per-control subclass hooks.
+
+Next likely steps
+- Add profile persistence (save/load/delete) using WDL helpers.
+- Add optional per-control-ID overrides for stubborn custom-drawn controls.
+- Add import/export for style profiles.

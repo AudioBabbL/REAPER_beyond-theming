@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commctrl.h>
 #include <vector>
 #include <string>
 #include <sstream>
@@ -19,6 +20,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #ifndef DWMWA_EXTENDED_FRAME_BOUNDS
 #define DWMWA_EXTENDED_FRAME_BOUNDS 9
@@ -34,6 +36,7 @@
 #endif
 
 extern "C" HRESULT WINAPI DwmGetWindowAttribute(HWND hwnd, DWORD dwAttribute, PVOID pvAttribute, DWORD cbAttribute);
+extern "C" HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute);
 
 namespace {
 constexpr char kActionId[] = "BEYONDTHEMING_UI_HELPER";
@@ -66,6 +69,14 @@ constexpr int IDC_PREVIEW_LIST_TEXT_LABEL = 2114;
 constexpr int IDC_PREVIEW_LIST_TEXT_EDIT = 2115;
 constexpr int IDC_PREVIEW_APPLY = 2116;
 constexpr int IDC_PREVIEW_CLEAR = 2117;
+constexpr int IDC_PREVIEW_STATIC_TEXT_LABEL = 2118;
+constexpr int IDC_PREVIEW_STATIC_TEXT_EDIT = 2119;
+constexpr int IDC_PREVIEW_CHECK_TEXT_LABEL = 2120;
+constexpr int IDC_PREVIEW_CHECK_TEXT_EDIT = 2121;
+constexpr int IDC_PREVIEW_GROUP_TEXT_LABEL = 2122;
+constexpr int IDC_PREVIEW_GROUP_TEXT_EDIT = 2123;
+constexpr int IDC_PREVIEW_USE_WINDOWS_DARK = 2124;
+constexpr int IDC_PREVIEW_TOGGLE_TITLEBAR_DARK = 2125;
 constexpr UINT_PTR IDT_HIGHLIGHT_TRACK = 1;
 constexpr int kBorderThickness = 5;
 constexpr COLORREF kOverlayKeyColor = RGB(1, 2, 3);
@@ -93,8 +104,16 @@ HWND g_hwndPreviewListBgLabel = nullptr;
 HWND g_hwndPreviewListBgEdit = nullptr;
 HWND g_hwndPreviewListTextLabel = nullptr;
 HWND g_hwndPreviewListTextEdit = nullptr;
+HWND g_hwndPreviewStaticTextLabel = nullptr;
+HWND g_hwndPreviewStaticTextEdit = nullptr;
+HWND g_hwndPreviewCheckTextLabel = nullptr;
+HWND g_hwndPreviewCheckTextEdit = nullptr;
+HWND g_hwndPreviewGroupTextLabel = nullptr;
+HWND g_hwndPreviewGroupTextEdit = nullptr;
 HWND g_hwndPreviewApplyButton = nullptr;
 HWND g_hwndPreviewClearButton = nullptr;
+HWND g_hwndPreviewUseWindowsDarkButton = nullptr;
+HWND g_hwndPreviewToggleTitlebarDarkButton = nullptr;
 HWND g_highlightTarget = nullptr;
 HWND g_inspectorTarget = nullptr;
 int g_commandId = 0;
@@ -111,6 +130,26 @@ std::vector<WindowEntry> g_entries;
 gaccel_register_t g_actionReg{};
 
 bool GetTargetFrameRect(HWND hwnd, RECT* outRect);
+void ApplyPreviewFromInspectorInputs(HWND inspectorHwnd);
+void RemovePreview(HWND hwnd);
+bool ApplyPreview(
+  HWND hwnd,
+  COLORREF windowBgColor,
+  COLORREF windowTextColor,
+  COLORREF buttonBgColor,
+  COLORREF buttonTextColor,
+  COLORREF editBgColor,
+  COLORREF editTextColor,
+  COLORREF listBgColor,
+  COLORREF listTextColor,
+  COLORREF staticTextColor,
+  COLORREF checkboxTextColor,
+  COLORREF groupBoxTextColor
+);
+
+bool SetImmersiveDarkMode(HWND hwnd, BOOL enabled);
+bool QueryImmersiveDarkMode(HWND hwnd, BOOL* outEnabled);
+HWND GetTargetTopLevelWindow(HWND hwnd);
 
 struct PreviewState {
   HWND hwnd = nullptr;
@@ -123,6 +162,9 @@ struct PreviewState {
   COLORREF editTextColor = RGB(255, 255, 255);
   COLORREF listBgColor = RGB(20, 20, 20);
   COLORREF listTextColor = RGB(255, 255, 255);
+  COLORREF staticTextColor = RGB(255, 255, 255);
+  COLORREF checkboxTextColor = RGB(255, 255, 255);
+  COLORREF groupBoxTextColor = RGB(255, 255, 255);
   HBRUSH windowBgBrush = nullptr;
   HBRUSH buttonBgBrush = nullptr;
   HBRUSH editBgBrush = nullptr;
@@ -193,6 +235,274 @@ BOOL CALLBACK InvalidateChildProc(HWND child, LPARAM) {
   return TRUE;
 }
 
+bool IsCheckboxLikeButtonType(DWORD_PTR type) {
+  return type == BS_CHECKBOX || type == BS_AUTOCHECKBOX || type == BS_RADIOBUTTON ||
+         type == BS_AUTORADIOBUTTON || type == BS_3STATE || type == BS_AUTO3STATE;
+}
+
+bool IsWindowClassA(HWND hwnd, const char* expectedClass) {
+  char className[64] = {};
+  GetClassNameA(hwnd, className, sizeof(className));
+  return _stricmp(className, expectedClass) == 0;
+}
+
+struct PreviewColorPack {
+  COLORREF windowBgColor = RGB(40, 40, 40);
+  COLORREF windowTextColor = RGB(255, 255, 255);
+  COLORREF buttonBgColor = RGB(80, 80, 80);
+  COLORREF buttonTextColor = RGB(255, 255, 255);
+  COLORREF editBgColor = RGB(30, 30, 30);
+  COLORREF editTextColor = RGB(255, 255, 255);
+  COLORREF listBgColor = RGB(20, 20, 20);
+  COLORREF listTextColor = RGB(255, 255, 255);
+  COLORREF staticTextColor = RGB(255, 255, 255);
+  COLORREF checkboxTextColor = RGB(255, 255, 255);
+  COLORREF groupBoxTextColor = RGB(255, 255, 255);
+};
+
+struct ApplyNestedDialogsCtx {
+  const PreviewColorPack* colors = nullptr;
+};
+
+struct CommonControlColorCtx {
+  COLORREF listBgColor = RGB(20, 20, 20);
+  COLORREF listTextColor = RGB(255, 255, 255);
+  bool useDefaults = false;
+};
+
+BOOL CALLBACK EnumApplyNestedDialogsProc(HWND child, LPARAM lParam) {
+  auto* ctx = reinterpret_cast<ApplyNestedDialogsCtx*>(lParam);
+  if (!ctx || !ctx->colors) return TRUE;
+
+  if (!IsWindowClassA(child, "#32770")) return TRUE;
+
+  const PreviewColorPack& c = *ctx->colors;
+  ApplyPreview(child,
+    c.windowBgColor,
+    c.windowTextColor,
+    c.buttonBgColor,
+    c.buttonTextColor,
+    c.editBgColor,
+    c.editTextColor,
+    c.listBgColor,
+    c.listTextColor,
+    c.staticTextColor,
+    c.checkboxTextColor,
+    c.groupBoxTextColor);
+  return TRUE;
+}
+
+BOOL CALLBACK EnumClearNestedDialogsProc(HWND child, LPARAM) {
+  if (IsWindowClassA(child, "#32770")) {
+    RemovePreview(child);
+  }
+  return TRUE;
+}
+
+BOOL CALLBACK EnumApplyCommonControlColorsProc(HWND child, LPARAM lParam) {
+  auto* ctx = reinterpret_cast<CommonControlColorCtx*>(lParam);
+  if (!ctx) return TRUE;
+
+  if (IsWindowClassA(child, "SysTreeView32")) {
+    COLORREF bg = ctx->useDefaults ? CLR_DEFAULT : ctx->listBgColor;
+    COLORREF text = ctx->useDefaults ? CLR_DEFAULT : ctx->listTextColor;
+    SendMessage(child, TVM_SETBKCOLOR, 0, static_cast<LPARAM>(bg));
+    SendMessage(child, TVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(text));
+    SendMessage(child, TVM_SETLINECOLOR, 0, static_cast<LPARAM>(text));
+    InvalidateRect(child, nullptr, TRUE);
+    UpdateWindow(child);
+  } else if (IsWindowClassA(child, "SysListView32")) {
+    COLORREF bg = ctx->useDefaults ? CLR_DEFAULT : ctx->listBgColor;
+    COLORREF text = ctx->useDefaults ? CLR_DEFAULT : ctx->listTextColor;
+    SendMessage(child, LVM_SETBKCOLOR, 0, static_cast<LPARAM>(bg));
+    SendMessage(child, LVM_SETTEXTBKCOLOR, 0, static_cast<LPARAM>(bg));
+    SendMessage(child, LVM_SETTEXTCOLOR, 0, static_cast<LPARAM>(text));
+    InvalidateRect(child, nullptr, TRUE);
+    UpdateWindow(child);
+  }
+
+  return TRUE;
+}
+
+void ApplyPreviewToPaneTargets(HWND target, const PreviewColorPack& colors) {
+  if (!IsWindow(target)) return;
+
+  ApplyNestedDialogsCtx nestedCtx;
+  nestedCtx.colors = &colors;
+  EnumChildWindows(target, EnumApplyNestedDialogsProc, reinterpret_cast<LPARAM>(&nestedCtx));
+
+  CommonControlColorCtx commonCtx;
+  commonCtx.listBgColor = colors.listBgColor;
+  commonCtx.listTextColor = colors.listTextColor;
+  commonCtx.useDefaults = false;
+  EnumChildWindows(target, EnumApplyCommonControlColorsProc, reinterpret_cast<LPARAM>(&commonCtx));
+}
+
+void ClearPreviewFromPaneTargets(HWND target) {
+  if (!IsWindow(target)) return;
+
+  EnumChildWindows(target, EnumClearNestedDialogsProc, 0);
+
+  CommonControlColorCtx commonCtx;
+  commonCtx.useDefaults = true;
+  EnumChildWindows(target, EnumApplyCommonControlColorsProc, reinterpret_cast<LPARAM>(&commonCtx));
+}
+
+bool ReadWindowsAppsUseLightTheme(DWORD* outValue) {
+  if (!outValue) return false;
+
+HKEY key = nullptr;
+  LONG openResult = RegOpenKeyExA(
+    HKEY_CURRENT_USER,
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+    0,
+    KEY_QUERY_VALUE,
+    &key
+  );
+  if (openResult != ERROR_SUCCESS || !key) return false;
+
+  DWORD value = 1;
+  DWORD type = 0;
+  DWORD size = sizeof(value);
+  LONG queryResult = RegQueryValueExA(key, "AppsUseLightTheme", nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size);
+  RegCloseKey(key);
+
+  if (queryResult != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(value)) return false;
+  *outValue = value;
+  return true;
+}
+
+void SetPreviewEditorsToWindowsThemePalette(bool darkMode) {
+  if (!g_hwndPreviewWinBgEdit || !g_hwndPreviewWinTextEdit || !g_hwndPreviewBtnBgEdit || !g_hwndPreviewBtnTextEdit ||
+      !g_hwndPreviewEditBgEdit || !g_hwndPreviewEditTextEdit || !g_hwndPreviewListBgEdit || !g_hwndPreviewListTextEdit ||
+      !g_hwndPreviewStaticTextEdit || !g_hwndPreviewCheckTextEdit || !g_hwndPreviewGroupTextEdit) {
+    return;
+  }
+
+  if (darkMode) {
+    SetWindowTextA(g_hwndPreviewWinBgEdit, "#202020");
+    SetWindowTextA(g_hwndPreviewWinTextEdit, "#E0E0E0");
+    SetWindowTextA(g_hwndPreviewBtnBgEdit, "#2E2E2E");
+    SetWindowTextA(g_hwndPreviewBtnTextEdit, "#F0F0F0");
+    SetWindowTextA(g_hwndPreviewEditBgEdit, "#1A1A1A");
+    SetWindowTextA(g_hwndPreviewEditTextEdit, "#F0F0F0");
+    SetWindowTextA(g_hwndPreviewListBgEdit, "#1A1A1A");
+    SetWindowTextA(g_hwndPreviewListTextEdit, "#F0F0F0");
+    SetWindowTextA(g_hwndPreviewStaticTextEdit, "#DADADA");
+    SetWindowTextA(g_hwndPreviewCheckTextEdit, "#DADADA");
+    SetWindowTextA(g_hwndPreviewGroupTextEdit, "#DADADA");
+  } else {
+    SetWindowTextA(g_hwndPreviewWinBgEdit, "#F0F0F0");
+    SetWindowTextA(g_hwndPreviewWinTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewBtnBgEdit, "#F0F0F0");
+    SetWindowTextA(g_hwndPreviewBtnTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewEditBgEdit, "#FFFFFF");
+    SetWindowTextA(g_hwndPreviewEditTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewListBgEdit, "#FFFFFF");
+    SetWindowTextA(g_hwndPreviewListTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewStaticTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewCheckTextEdit, "#000000");
+    SetWindowTextA(g_hwndPreviewGroupTextEdit, "#000000");
+  }
+}
+
+void ApplyWindowsDarkPresetFromInspector(HWND inspectorHwnd) {
+  DWORD appsUseLightTheme = 1;
+  if (!ReadWindowsAppsUseLightTheme(&appsUseLightTheme)) {
+    MessageBoxA(inspectorHwnd,
+      "Could not read Windows theme preference from AppsUseLightTheme.",
+      "UI Helper",
+      MB_ICONWARNING | MB_OK);
+    return;
+  }
+
+  const bool darkMode = appsUseLightTheme == 0;
+  SetPreviewEditorsToWindowsThemePalette(darkMode);
+  ApplyPreviewFromInspectorInputs(inspectorHwnd);
+}
+
+HWND GetTargetTopLevelWindow(HWND hwnd) {
+  if (!IsWindow(hwnd)) return nullptr;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  return root ? root : hwnd;
+}
+
+bool SetImmersiveDarkMode(HWND hwnd, BOOL enabled) {
+  if (!IsWindow(hwnd)) return false;
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+  const DWORD attrPrimary = DWMWA_USE_IMMERSIVE_DARK_MODE;
+  const DWORD attrFallback = 19;
+
+  HRESULT hr = DwmSetWindowAttribute(hwnd, attrPrimary, &enabled, sizeof(enabled));
+  if (SUCCEEDED(hr)) return true;
+
+  hr = DwmSetWindowAttribute(hwnd, attrFallback, &enabled, sizeof(enabled));
+  return SUCCEEDED(hr);
+}
+
+bool QueryImmersiveDarkMode(HWND hwnd, BOOL* outEnabled) {
+  if (!IsWindow(hwnd) || !outEnabled) return false;
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+  const DWORD attrPrimary = DWMWA_USE_IMMERSIVE_DARK_MODE;
+  const DWORD attrFallback = 19;
+
+  BOOL enabled = FALSE;
+  HRESULT hr = DwmGetWindowAttribute(hwnd, attrPrimary, &enabled, sizeof(enabled));
+  if (SUCCEEDED(hr)) {
+    *outEnabled = enabled;
+    return true;
+  }
+
+  hr = DwmGetWindowAttribute(hwnd, attrFallback, &enabled, sizeof(enabled));
+  if (SUCCEEDED(hr)) {
+    *outEnabled = enabled;
+    return true;
+  }
+
+  return false;
+}
+
+void ToggleTitleBarDarkModeFromInspector(HWND inspectorHwnd) {
+  if (!IsWindow(g_inspectorTarget)) {
+    MessageBoxA(inspectorHwnd, "Selected target window is no longer valid.", "UI Helper", MB_ICONWARNING | MB_OK);
+    return;
+  }
+
+  HWND topLevel = GetTargetTopLevelWindow(g_inspectorTarget);
+  if (!topLevel || !IsWindow(topLevel)) {
+    MessageBoxA(inspectorHwnd, "Could not resolve top-level window for target.", "UI Helper", MB_ICONWARNING | MB_OK);
+    return;
+  }
+
+  BOOL current = FALSE;
+  BOOL desired = TRUE;
+  if (QueryImmersiveDarkMode(topLevel, &current)) {
+    desired = current ? FALSE : TRUE;
+  }
+
+  if (!SetImmersiveDarkMode(topLevel, desired)) {
+    MessageBoxA(inspectorHwnd,
+      "DWM immersive dark title bar is not available for this window/OS build.",
+      "UI Helper",
+      MB_ICONWARNING | MB_OK);
+    return;
+  }
+
+  SetWindowPos(topLevel, nullptr, 0, 0, 0, 0,
+    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+
+  MessageBoxA(inspectorHwnd,
+    desired ? "Enabled immersive dark title bar." : "Disabled immersive dark title bar.",
+    "UI Helper",
+    MB_OK);
+}
+
 LRESULT CALLBACK PreviewWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   auto stateIt = g_previewStates.find(hwnd);
   if (stateIt == g_previewStates.end()) {
@@ -216,8 +526,34 @@ LRESULT CALLBACK PreviewWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     case WM_CTLCOLORDLG:
     case WM_CTLCOLORBTN: {
       HDC dc = reinterpret_cast<HDC>(wParam);
+      HWND child = reinterpret_cast<HWND>(lParam);
+
+      if (msg == WM_CTLCOLORSTATIC && child && IsWindowClassA(child, "Button")) {
+        LONG_PTR childStyle = GetWindowLongPtr(child, GWL_STYLE);
+        DWORD_PTR type = static_cast<DWORD_PTR>(childStyle) & BS_TYPEMASK;
+        if (type == BS_GROUPBOX) {
+          SetTextColor(dc, state.groupBoxTextColor);
+          SetBkColor(dc, state.windowBgColor);
+          return reinterpret_cast<INT_PTR>(state.windowBgBrush);
+        }
+      }
 
       if (msg == WM_CTLCOLORBTN) {
+        if (child && IsWindowClassA(child, "Button")) {
+          LONG_PTR childStyle = GetWindowLongPtr(child, GWL_STYLE);
+          DWORD_PTR type = static_cast<DWORD_PTR>(childStyle) & BS_TYPEMASK;
+          if (type == BS_GROUPBOX) {
+            SetTextColor(dc, state.groupBoxTextColor);
+            SetBkColor(dc, state.windowBgColor);
+            return reinterpret_cast<INT_PTR>(state.windowBgBrush);
+          }
+          if (IsCheckboxLikeButtonType(type)) {
+            SetTextColor(dc, state.checkboxTextColor);
+            SetBkColor(dc, state.windowBgColor);
+            return reinterpret_cast<INT_PTR>(state.windowBgBrush);
+          }
+        }
+
         SetTextColor(dc, state.buttonTextColor);
         SetBkColor(dc, state.buttonBgColor);
         return reinterpret_cast<INT_PTR>(state.buttonBgBrush);
@@ -233,6 +569,12 @@ LRESULT CALLBACK PreviewWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         SetTextColor(dc, state.listTextColor);
         SetBkColor(dc, state.listBgColor);
         return reinterpret_cast<INT_PTR>(state.listBgBrush);
+      }
+
+      if (msg == WM_CTLCOLORSTATIC) {
+        SetTextColor(dc, state.staticTextColor);
+        SetBkColor(dc, state.windowBgColor);
+        return reinterpret_cast<INT_PTR>(state.windowBgBrush);
       }
 
       SetTextColor(dc, state.windowTextColor);
@@ -288,7 +630,10 @@ bool ApplyPreview(
   COLORREF editBgColor,
   COLORREF editTextColor,
   COLORREF listBgColor,
-  COLORREF listTextColor
+  COLORREF listTextColor,
+  COLORREF staticTextColor,
+  COLORREF checkboxTextColor,
+  COLORREF groupBoxTextColor
 ) {
   if (!IsWindow(hwnd)) return false;
 
@@ -326,6 +671,9 @@ bool ApplyPreview(
   state.editTextColor = editTextColor;
   state.listBgColor = listBgColor;
   state.listTextColor = listTextColor;
+  state.staticTextColor = staticTextColor;
+  state.checkboxTextColor = checkboxTextColor;
+  state.groupBoxTextColor = groupBoxTextColor;
   state.windowBgBrush = windowBgBrush;
   state.buttonBgBrush = buttonBgBrush;
   state.editBgBrush = editBgBrush;
@@ -397,6 +745,188 @@ struct ButtonEnumCtx {
   int count = 0;
 };
 
+struct ChildEnumCtx {
+  std::ostringstream* output = nullptr;
+  int count = 0;
+};
+
+struct TargetGroupEnumCtx {
+  std::vector<std::string> staticTextTargets;
+  std::vector<std::string> editTargets;
+  std::vector<std::string> listTargets;
+  std::vector<std::string> comboTargets;
+  std::vector<std::string> checkboxRadioTargets;
+  std::vector<std::string> groupBoxTargets;
+  std::vector<std::string> pushButtonTargets;
+};
+
+std::string JoinHints(const std::vector<std::string>& hints) {
+  if (hints.empty()) return "none";
+
+  std::ostringstream output;
+  for (size_t i = 0; i < hints.size(); ++i) {
+    if (i > 0) output << ", ";
+    output << hints[i];
+  }
+  return output.str();
+}
+
+std::string DescribeControlRole(const std::string& className, DWORD_PTR style) {
+  const std::string lowerClass = ToLower(className);
+  if (lowerClass == "button") {
+    DWORD_PTR type = style & BS_TYPEMASK;
+    switch (type) {
+      case BS_PUSHBUTTON: return "push button";
+      case BS_DEFPUSHBUTTON: return "default push button";
+      case BS_CHECKBOX: return "checkbox";
+      case BS_AUTOCHECKBOX: return "auto checkbox";
+      case BS_RADIOBUTTON: return "radio button";
+      case BS_3STATE: return "3-state checkbox";
+      case BS_AUTO3STATE: return "auto 3-state checkbox";
+      case BS_GROUPBOX: return "group box";
+      case BS_AUTORADIOBUTTON: return "auto radio button";
+      case BS_OWNERDRAW: return "owner-draw button";
+#ifdef BS_COMMANDLINK
+      case BS_COMMANDLINK: return "command link";
+#endif
+#ifdef BS_DEFCOMMANDLINK
+      case BS_DEFCOMMANDLINK: return "default command link";
+#endif
+#ifdef BS_SPLITBUTTON
+      case BS_SPLITBUTTON: return "split button";
+#endif
+#ifdef BS_DEFSPLITBUTTON
+      case BS_DEFSPLITBUTTON: return "default split button";
+#endif
+      default: return "button";
+    }
+  }
+
+  if (lowerClass == "static") {
+    if ((style & SS_TYPEMASK) == SS_OWNERDRAW) return "owner-draw static";
+    return "static";
+  }
+
+  if (lowerClass == "edit") return "edit";
+  if (lowerClass == "listbox") return "listbox";
+  if (lowerClass == "combobox") return "combobox";
+  if (lowerClass == "syslistview32") return "list view";
+  if (lowerClass == "systreeview32") return "tree view";
+  if (lowerClass == "rebarwindow32") return "rebar";
+
+  return className;
+}
+
+std::string DescribePaintHints(HWND hwnd, const std::string& className, DWORD_PTR style, DWORD_PTR exStyle) {
+  std::vector<std::string> hints;
+  const std::string lowerClass = ToLower(className);
+
+  DWORD_PTR wndProc = static_cast<DWORD_PTR>(GetWindowLongPtr(hwnd, GWLP_WNDPROC));
+  DWORD_PTR clsProc = static_cast<DWORD_PTR>(GetClassLongPtr(hwnd, GCLP_WNDPROC));
+  if (wndProc && clsProc && wndProc != clsProc) {
+    hints.push_back("subclassed");
+  }
+
+  if (lowerClass == "button" && ((style & BS_TYPEMASK) == BS_OWNERDRAW || (style & BS_FLAT))) {
+    hints.push_back("button custom-draw/owner-draw possible");
+  }
+  if (lowerClass == "static" && ((style & SS_TYPEMASK) == SS_OWNERDRAW)) {
+    hints.push_back("owner-draw static");
+  }
+  if (lowerClass == "listbox" && (style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE))) {
+    hints.push_back("owner-draw listbox");
+  }
+  if (lowerClass == "combobox" && (style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE))) {
+    hints.push_back("owner-draw combobox");
+  }
+  if (exStyle & WS_EX_LAYERED) {
+    hints.push_back("layered");
+  }
+  if (exStyle & WS_EX_COMPOSITED) {
+    hints.push_back("composited");
+  }
+
+  using GetWindowThemeFn = HANDLE (WINAPI*)(HWND);
+  static GetWindowThemeFn getWindowTheme = []() -> GetWindowThemeFn {
+    HMODULE module = GetModuleHandleA("uxtheme.dll");
+    if (!module) {
+      module = LoadLibraryA("uxtheme.dll");
+    }
+    if (!module) return nullptr;
+    return reinterpret_cast<GetWindowThemeFn>(GetProcAddress(module, "GetWindowTheme"));
+  }();
+
+  HANDLE theme = getWindowTheme ? getWindowTheme(hwnd) : nullptr;
+  if (theme) {
+    hints.push_back("uxtheme-enabled");
+  }
+
+  return JoinHints(hints);
+}
+
+std::string BuildControlRef(HWND hwnd, int ctrlId, const std::string& className, const std::string& text) {
+  std::ostringstream output;
+  output << "ID=" << ctrlId
+         << " " << className
+         << " HWND=" << HwndToHex(hwnd);
+  if (!text.empty()) {
+    output << " Text=\"" << text << "\"";
+  }
+  return output.str();
+}
+
+void AddTargetExample(std::vector<std::string>& targets, const std::string& value) {
+  constexpr size_t kMaxExamples = 8;
+  if (targets.size() < kMaxExamples) {
+    targets.push_back(value);
+  }
+}
+
+std::string DescribeColorRoute(const std::string& className, DWORD_PTR style) {
+  const std::string lowerClass = ToLower(className);
+  if (lowerClass == "static") {
+    return "WM_CTLCOLORSTATIC (window text/bg channel)";
+  }
+  if (lowerClass == "edit") {
+    return "WM_CTLCOLOREDIT (edit text/bg channel)";
+  }
+  if (lowerClass == "listbox") {
+    return "WM_CTLCOLORLISTBOX (list text/bg channel)";
+  }
+  if (lowerClass == "combobox") {
+    return "ComboBox uses child EDIT/LISTBOX paint paths; parent WM_CTLCOLOR is partial";
+  }
+  if (lowerClass == "button") {
+    DWORD_PTR type = style & BS_TYPEMASK;
+    if (type == BS_GROUPBOX) {
+      return "Group box text via WM_CTLCOLORSTATIC/WM_CTLCOLORBTN (theme dependent)";
+    }
+    if (type == BS_CHECKBOX || type == BS_AUTOCHECKBOX || type == BS_RADIOBUTTON ||
+        type == BS_AUTORADIOBUTTON || type == BS_3STATE || type == BS_AUTO3STATE) {
+      return "Checkbox/radio text via WM_CTLCOLORBTN (theme dependent)";
+    }
+    if (type == BS_OWNERDRAW) {
+      return "Owner-draw button: colors from WM_DRAWITEM/custom draw";
+    }
+    return "Push button is usually theme-rendered; WM_CTLCOLORBTN often limited";
+  }
+  if (lowerClass == "systreeview32" || lowerClass == "syslistview32") {
+    return "Common controls often require control-specific messages (e.g. TVM_/LVM_)";
+  }
+  return "Unknown/custom route; inspect subclass/owner-draw path";
+}
+
+std::string JoinExamples(const std::vector<std::string>& values) {
+  if (values.empty()) return "none";
+
+  std::ostringstream output;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) output << " || ";
+    output << values[i];
+  }
+  return output.str();
+}
+
 BOOL CALLBACK EnumButtonChildrenProc(HWND child, LPARAM lParam) {
   auto* ctx = reinterpret_cast<ButtonEnumCtx*>(lParam);
   if (!ctx || !ctx->output) return TRUE;
@@ -416,6 +946,77 @@ BOOL CALLBACK EnumButtonChildrenProc(HWND child, LPARAM lParam) {
                << " | ExStyle=" << DwordToHex(static_cast<DWORD_PTR>(exStyle))
                << "\r\n";
   ctx->count++;
+  return TRUE;
+}
+
+BOOL CALLBACK EnumDetailedChildrenProc(HWND child, LPARAM lParam) {
+  auto* ctx = reinterpret_cast<ChildEnumCtx*>(lParam);
+  if (!ctx || !ctx->output) return TRUE;
+
+  char cls[256] = {};
+  char text[512] = {};
+  GetClassNameA(child, cls, sizeof(cls));
+  GetWindowTextA(child, text, sizeof(text));
+
+  LONG_PTR style = GetWindowLongPtr(child, GWL_STYLE);
+  LONG_PTR exStyle = GetWindowLongPtr(child, GWL_EXSTYLE);
+  int ctrlId = GetDlgCtrlID(child);
+  DWORD_PTR classStyle = static_cast<DWORD_PTR>(GetClassLongPtr(child, GCL_STYLE));
+  UINT uiState = static_cast<UINT>(SendMessage(child, WM_QUERYUISTATE, 0, 0));
+
+  *ctx->output << "  - HWND=" << HwndToHex(child)
+               << " | ID=" << ctrlId
+               << " | Class=" << cls
+               << " | Role=" << DescribeControlRole(cls, static_cast<DWORD_PTR>(style))
+               << " | Text=\"" << (text[0] ? text : "") << "\""
+               << " | Style=" << DwordToHex(static_cast<DWORD_PTR>(style))
+               << " | ExStyle=" << DwordToHex(static_cast<DWORD_PTR>(exStyle))
+               << " | ClassStyle=" << DwordToHex(classStyle)
+               << " | Font=" << DescribeFont(child)
+               << " | PaintHints=" << DescribePaintHints(child, cls, static_cast<DWORD_PTR>(style), static_cast<DWORD_PTR>(exStyle))
+               << " | ColorRoute=" << DescribeColorRoute(cls, static_cast<DWORD_PTR>(style))
+               << " | UIState=" << DwordToHex(uiState)
+               << "\r\n";
+  ctx->count++;
+  return TRUE;
+}
+
+BOOL CALLBACK EnumTargetGroupsProc(HWND child, LPARAM lParam) {
+  auto* ctx = reinterpret_cast<TargetGroupEnumCtx*>(lParam);
+  if (!ctx) return TRUE;
+
+  char cls[256] = {};
+  char text[512] = {};
+  GetClassNameA(child, cls, sizeof(cls));
+  GetWindowTextA(child, text, sizeof(text));
+  LONG_PTR style = GetWindowLongPtr(child, GWL_STYLE);
+  int ctrlId = GetDlgCtrlID(child);
+
+  const std::string className = cls;
+  const std::string textValue = text[0] ? text : "";
+  const std::string controlRef = BuildControlRef(child, ctrlId, className, textValue);
+  const std::string lowerClass = ToLower(className);
+
+  if (lowerClass == "static") {
+    AddTargetExample(ctx->staticTextTargets, controlRef);
+  } else if (lowerClass == "edit") {
+    AddTargetExample(ctx->editTargets, controlRef);
+  } else if (lowerClass == "listbox") {
+    AddTargetExample(ctx->listTargets, controlRef);
+  } else if (lowerClass == "combobox") {
+    AddTargetExample(ctx->comboTargets, controlRef);
+  } else if (lowerClass == "button") {
+    DWORD_PTR type = static_cast<DWORD_PTR>(style) & BS_TYPEMASK;
+    if (type == BS_GROUPBOX) {
+      AddTargetExample(ctx->groupBoxTargets, controlRef);
+    } else if (type == BS_CHECKBOX || type == BS_AUTOCHECKBOX || type == BS_RADIOBUTTON ||
+               type == BS_AUTORADIOBUTTON || type == BS_3STATE || type == BS_AUTO3STATE) {
+      AddTargetExample(ctx->checkboxRadioTargets, controlRef);
+    } else {
+      AddTargetExample(ctx->pushButtonTargets, controlRef);
+    }
+  }
+
   return TRUE;
 }
 
@@ -493,8 +1094,34 @@ std::string BuildStyleReport(HWND hwnd) {
     report << "  (none detected)\r\n";
   }
 
+  report << "\r\nChild Controls (detailed)\r\n";
+  ChildEnumCtx childCtx;
+  childCtx.output = &report;
+  EnumChildWindows(hwnd, EnumDetailedChildrenProc, reinterpret_cast<LPARAM>(&childCtx));
+  if (childCtx.count == 0) {
+    report << "  (none detected)\r\n";
+  }
+
+  TargetGroupEnumCtx targetCtx;
+  EnumChildWindows(hwnd, EnumTargetGroupsProc, reinterpret_cast<LPARAM>(&targetCtx));
+
+  report << "\r\nTargetable Color Groups\r\n";
+  report << "  Overall window background: "
+         << "Dialog class " << cls
+         << " via WM_ERASEBKGND / WM_CTLCOLORDLG (scope is dialog client area).\r\n";
+  report << "  Overall window text (practical): mostly STATIC/group-box/checkbox label text, not full dialog chrome.\r\n";
+  report << "  STATIC label targets: " << JoinExamples(targetCtx.staticTextTargets) << "\r\n";
+  report << "  EDIT targets: " << JoinExamples(targetCtx.editTargets) << "\r\n";
+  report << "  LISTBOX targets: " << JoinExamples(targetCtx.listTargets) << "\r\n";
+  report << "  COMBOBOX targets: " << JoinExamples(targetCtx.comboTargets) << "\r\n";
+  report << "  Checkbox/radio targets: " << JoinExamples(targetCtx.checkboxRadioTargets) << "\r\n";
+  report << "  Group box targets: " << JoinExamples(targetCtx.groupBoxTargets) << "\r\n";
+  report << "  Push button targets (theme-limited): " << JoinExamples(targetCtx.pushButtonTargets) << "\r\n";
+
   report << "\r\nNotes\r\n";
-  report << "  Values above are retrievable Win32 properties; owner-drawn/custom themed controls may paint different runtime colors.\r\n";
+  report << "  WM_CTLCOLOR* preview hooks only affect controls that ask parent for colors (usually STATIC/EDIT/LISTBOX and some BUTTON cases).\r\n";
+  report << "  Themed push buttons often ignore parent background brushes; use owner/custom draw or control-specific theming hooks to recolor those.\r\n";
+  report << "  If PaintHints includes subclassed/owner-draw/uxtheme-enabled, prefer targeting that control path instead of global window text/background colors.\r\n";
   return report.str();
 }
 
@@ -749,7 +1376,8 @@ std::string GetWindowTextStdString(HWND hwnd) {
 
 void SetPreviewEditorsFromTarget(HWND target) {
   if (!g_hwndPreviewWinBgEdit || !g_hwndPreviewWinTextEdit || !g_hwndPreviewBtnBgEdit || !g_hwndPreviewBtnTextEdit ||
-      !g_hwndPreviewEditBgEdit || !g_hwndPreviewEditTextEdit || !g_hwndPreviewListBgEdit || !g_hwndPreviewListTextEdit) {
+      !g_hwndPreviewEditBgEdit || !g_hwndPreviewEditTextEdit || !g_hwndPreviewListBgEdit || !g_hwndPreviewListTextEdit ||
+      !g_hwndPreviewStaticTextEdit || !g_hwndPreviewCheckTextEdit || !g_hwndPreviewGroupTextEdit) {
     return;
   }
 
@@ -763,6 +1391,9 @@ void SetPreviewEditorsFromTarget(HWND target) {
     SetWindowTextA(g_hwndPreviewEditTextEdit, ColorRefToHex(it->second.editTextColor).c_str());
     SetWindowTextA(g_hwndPreviewListBgEdit, ColorRefToHex(it->second.listBgColor).c_str());
     SetWindowTextA(g_hwndPreviewListTextEdit, ColorRefToHex(it->second.listTextColor).c_str());
+    SetWindowTextA(g_hwndPreviewStaticTextEdit, ColorRefToHex(it->second.staticTextColor).c_str());
+    SetWindowTextA(g_hwndPreviewCheckTextEdit, ColorRefToHex(it->second.checkboxTextColor).c_str());
+    SetWindowTextA(g_hwndPreviewGroupTextEdit, ColorRefToHex(it->second.groupBoxTextColor).c_str());
     return;
   }
 
@@ -774,6 +1405,9 @@ void SetPreviewEditorsFromTarget(HWND target) {
   SetWindowTextA(g_hwndPreviewEditTextEdit, "#FFFFFF");
   SetWindowTextA(g_hwndPreviewListBgEdit, "#141414");
   SetWindowTextA(g_hwndPreviewListTextEdit, "#FFFFFF");
+  SetWindowTextA(g_hwndPreviewStaticTextEdit, "#FFFFFF");
+  SetWindowTextA(g_hwndPreviewCheckTextEdit, "#FFFFFF");
+  SetWindowTextA(g_hwndPreviewGroupTextEdit, "#FFFFFF");
 }
 
 void ApplyPreviewFromInspectorInputs(HWND inspectorHwnd) {
@@ -790,6 +1424,9 @@ void ApplyPreviewFromInspectorInputs(HWND inspectorHwnd) {
   COLORREF editTextColor = 0;
   COLORREF listBgColor = 0;
   COLORREF listTextColor = 0;
+  COLORREF staticTextColor = 0;
+  COLORREF checkboxTextColor = 0;
+  COLORREF groupBoxTextColor = 0;
 
   std::string windowBgText = GetWindowTextStdString(g_hwndPreviewWinBgEdit);
   std::string windowTextText = GetWindowTextStdString(g_hwndPreviewWinTextEdit);
@@ -799,6 +1436,9 @@ void ApplyPreviewFromInspectorInputs(HWND inspectorHwnd) {
   std::string editTextText = GetWindowTextStdString(g_hwndPreviewEditTextEdit);
   std::string listBgText = GetWindowTextStdString(g_hwndPreviewListBgEdit);
   std::string listTextText = GetWindowTextStdString(g_hwndPreviewListTextEdit);
+  std::string staticText = GetWindowTextStdString(g_hwndPreviewStaticTextEdit);
+  std::string checkboxText = GetWindowTextStdString(g_hwndPreviewCheckTextEdit);
+  std::string groupboxText = GetWindowTextStdString(g_hwndPreviewGroupTextEdit);
 
   if (!ParseHexColor(windowBgText, &windowBgColor) ||
       !ParseHexColor(windowTextText, &windowTextColor) ||
@@ -807,23 +1447,44 @@ void ApplyPreviewFromInspectorInputs(HWND inspectorHwnd) {
       !ParseHexColor(editBgText, &editBgColor) ||
       !ParseHexColor(editTextText, &editTextColor) ||
       !ParseHexColor(listBgText, &listBgColor) ||
-      !ParseHexColor(listTextText, &listTextColor)) {
+      !ParseHexColor(listTextText, &listTextColor) ||
+      !ParseHexColor(staticText, &staticTextColor) ||
+      !ParseHexColor(checkboxText, &checkboxTextColor) ||
+      !ParseHexColor(groupboxText, &groupBoxTextColor)) {
     MessageBoxA(inspectorHwnd, "Enter colors as #RRGGBB (for example #FF00FF).", "Invalid Color", MB_ICONWARNING | MB_OK);
     return;
   }
 
+  PreviewColorPack colors;
+  colors.windowBgColor = windowBgColor;
+  colors.windowTextColor = windowTextColor;
+  colors.buttonBgColor = buttonBgColor;
+  colors.buttonTextColor = buttonTextColor;
+  colors.editBgColor = editBgColor;
+  colors.editTextColor = editTextColor;
+  colors.listBgColor = listBgColor;
+  colors.listTextColor = listTextColor;
+  colors.staticTextColor = staticTextColor;
+  colors.checkboxTextColor = checkboxTextColor;
+  colors.groupBoxTextColor = groupBoxTextColor;
+
   if (!ApplyPreview(g_inspectorTarget,
-      windowBgColor,
-      windowTextColor,
-      buttonBgColor,
-      buttonTextColor,
-      editBgColor,
-      editTextColor,
-      listBgColor,
-      listTextColor)) {
+      colors.windowBgColor,
+      colors.windowTextColor,
+      colors.buttonBgColor,
+      colors.buttonTextColor,
+      colors.editBgColor,
+      colors.editTextColor,
+      colors.listBgColor,
+      colors.listTextColor,
+      colors.staticTextColor,
+      colors.checkboxTextColor,
+      colors.groupBoxTextColor)) {
     MessageBoxA(inspectorHwnd, "Could not apply preview to this window.", "UI Helper", MB_ICONWARNING | MB_OK);
     return;
   }
+
+  ApplyPreviewToPaneTargets(g_inspectorTarget, colors);
 
   if (g_hwndInspectorText && IsWindow(g_hwndInspectorText)) {
     std::string report = BuildStyleReport(g_inspectorTarget);
@@ -838,6 +1499,7 @@ void ClearPreviewFromInspector(HWND inspectorHwnd) {
   }
 
   RemovePreview(g_inspectorTarget);
+  ClearPreviewFromPaneTargets(g_inspectorTarget);
   SetPreviewEditorsFromTarget(g_inspectorTarget);
   if (g_hwndInspectorText && IsWindow(g_hwndInspectorText)) {
     std::string report = BuildStyleReport(g_inspectorTarget);
@@ -888,11 +1550,32 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       g_hwndPreviewListTextEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "#FFFFFF", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         482, 98, 110, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_LIST_TEXT_EDIT)), static_cast<HINSTANCE>(g_hInstance), nullptr);
 
+      g_hwndPreviewStaticTextLabel = CreateWindowExA(0, "STATIC", "Static Text (#RRGGBB):", WS_CHILD | WS_VISIBLE,
+        320, 130, 160, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_STATIC_TEXT_LABEL)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+      g_hwndPreviewStaticTextEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "#FFFFFF", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        482, 128, 110, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_STATIC_TEXT_EDIT)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+
+      g_hwndPreviewCheckTextLabel = CreateWindowExA(0, "STATIC", "Check/Radio Text (#RRGGBB):", WS_CHILD | WS_VISIBLE,
+        10, 130, 170, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_CHECK_TEXT_LABEL)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+      g_hwndPreviewCheckTextEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "#FFFFFF", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        182, 128, 110, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_CHECK_TEXT_EDIT)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+
+      g_hwndPreviewGroupTextLabel = CreateWindowExA(0, "STATIC", "Group Box Text (#RRGGBB):", WS_CHILD | WS_VISIBLE,
+        10, 160, 170, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_GROUP_TEXT_LABEL)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+      g_hwndPreviewGroupTextEdit = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "#FFFFFF", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        182, 158, 110, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_GROUP_TEXT_EDIT)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+
       g_hwndPreviewApplyButton = CreateWindowExA(0, "BUTTON", "Apply Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         620, 38, 130, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_APPLY)), static_cast<HINSTANCE>(g_hInstance), nullptr);
 
       g_hwndPreviewClearButton = CreateWindowExA(0, "BUTTON", "Clear Preview", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
         760, 38, 130, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_CLEAR)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+
+      g_hwndPreviewUseWindowsDarkButton = CreateWindowExA(0, "BUTTON", "Use Windows Dark", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        620, 76, 130, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_USE_WINDOWS_DARK)), static_cast<HINSTANCE>(g_hInstance), nullptr);
+
+      g_hwndPreviewToggleTitlebarDarkButton = CreateWindowExA(0, "BUTTON", "Toggle Titlebar Dark", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+        760, 76, 130, 30, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_TOGGLE_TITLEBAR_DARK)), static_cast<HINSTANCE>(g_hInstance), nullptr);
 
       g_hwndInspectorText = CreateWindowExA(
         WS_EX_CLIENTEDGE,
@@ -938,6 +1621,8 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       const int r2 = r1 + rowH + rowGap;
       const int r3 = r2 + rowH + rowGap;
       const int r4 = r3 + rowH + rowGap;
+      const int r5 = r4 + rowH + rowGap;
+      const int r6 = r5 + rowH + rowGap;
 
       if (g_hwndPreviewWinBgLabel) MoveWindow(g_hwndPreviewWinBgLabel, leftColX, r1 + 3, labelW, rowH, TRUE);
       if (g_hwndPreviewWinBgEdit) MoveWindow(g_hwndPreviewWinBgEdit, leftEditX, r1, editW, rowH, TRUE);
@@ -947,6 +1632,10 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       if (g_hwndPreviewBtnBgEdit) MoveWindow(g_hwndPreviewBtnBgEdit, leftEditX, r3, editW, rowH, TRUE);
       if (g_hwndPreviewBtnTextLabel) MoveWindow(g_hwndPreviewBtnTextLabel, leftColX, r4 + 3, labelW, rowH, TRUE);
       if (g_hwndPreviewBtnTextEdit) MoveWindow(g_hwndPreviewBtnTextEdit, leftEditX, r4, editW, rowH, TRUE);
+      if (g_hwndPreviewCheckTextLabel) MoveWindow(g_hwndPreviewCheckTextLabel, leftColX, r5 + 3, labelW, rowH, TRUE);
+      if (g_hwndPreviewCheckTextEdit) MoveWindow(g_hwndPreviewCheckTextEdit, leftEditX, r5, editW, rowH, TRUE);
+      if (g_hwndPreviewGroupTextLabel) MoveWindow(g_hwndPreviewGroupTextLabel, leftColX, r6 + 3, labelW, rowH, TRUE);
+      if (g_hwndPreviewGroupTextEdit) MoveWindow(g_hwndPreviewGroupTextEdit, leftEditX, r6, editW, rowH, TRUE);
 
       if (g_hwndPreviewEditBgLabel) MoveWindow(g_hwndPreviewEditBgLabel, rightColX, r1 + 3, labelW, rowH, TRUE);
       if (g_hwndPreviewEditBgEdit) MoveWindow(g_hwndPreviewEditBgEdit, rightEditX, r1, editW, rowH, TRUE);
@@ -956,19 +1645,24 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       if (g_hwndPreviewListBgEdit) MoveWindow(g_hwndPreviewListBgEdit, rightEditX, r3, editW, rowH, TRUE);
       if (g_hwndPreviewListTextLabel) MoveWindow(g_hwndPreviewListTextLabel, rightColX, r4 + 3, labelW, rowH, TRUE);
       if (g_hwndPreviewListTextEdit) MoveWindow(g_hwndPreviewListTextEdit, rightEditX, r4, editW, rowH, TRUE);
+      if (g_hwndPreviewStaticTextLabel) MoveWindow(g_hwndPreviewStaticTextLabel, rightColX, r5 + 3, labelW, rowH, TRUE);
+      if (g_hwndPreviewStaticTextEdit) MoveWindow(g_hwndPreviewStaticTextEdit, rightEditX, r5, editW, rowH, TRUE);
 
-      const int buttonY = r4 + rowH + rowGap + 8;
+      const int buttonY = r6 + rowH + rowGap + 8;
       const int btnW = 130;
       const int btnH = 30;
       const int clearX = max(rightEditX, width - margin - btnW);
       const int applyX = max(leftEditX, clearX - 10 - btnW);
+      const int buttonY2 = buttonY + btnH + 6;
 
       if (g_hwndPreviewApplyButton) MoveWindow(g_hwndPreviewApplyButton, applyX, buttonY, btnW, btnH, TRUE);
       if (g_hwndPreviewClearButton) MoveWindow(g_hwndPreviewClearButton, clearX, buttonY, btnW, btnH, TRUE);
+      if (g_hwndPreviewUseWindowsDarkButton) MoveWindow(g_hwndPreviewUseWindowsDarkButton, applyX, buttonY2, btnW, btnH, TRUE);
+      if (g_hwndPreviewToggleTitlebarDarkButton) MoveWindow(g_hwndPreviewToggleTitlebarDarkButton, clearX, buttonY2, btnW, btnH, TRUE);
 
       int paneY = (height * 2) / 3;
-      if (paneY < buttonY + btnH + 16) {
-        paneY = buttonY + btnH + 16;
+      if (paneY < buttonY2 + btnH + 16) {
+        paneY = buttonY2 + btnH + 16;
       }
 
       if (g_hwndInspectorText && IsWindow(g_hwndInspectorText)) {
@@ -985,6 +1679,14 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       }
       if (controlId == IDC_PREVIEW_CLEAR) {
         ClearPreviewFromInspector(hwnd);
+        return 0;
+      }
+      if (controlId == IDC_PREVIEW_USE_WINDOWS_DARK) {
+        ApplyWindowsDarkPresetFromInspector(hwnd);
+        return 0;
+      }
+      if (controlId == IDC_PREVIEW_TOGGLE_TITLEBAR_DARK) {
+        ToggleTitleBarDarkModeFromInspector(hwnd);
         return 0;
       }
       break;
@@ -1008,8 +1710,16 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       g_hwndPreviewListBgEdit = nullptr;
       g_hwndPreviewListTextLabel = nullptr;
       g_hwndPreviewListTextEdit = nullptr;
+      g_hwndPreviewStaticTextLabel = nullptr;
+      g_hwndPreviewStaticTextEdit = nullptr;
+      g_hwndPreviewCheckTextLabel = nullptr;
+      g_hwndPreviewCheckTextEdit = nullptr;
+      g_hwndPreviewGroupTextLabel = nullptr;
+      g_hwndPreviewGroupTextEdit = nullptr;
       g_hwndPreviewApplyButton = nullptr;
       g_hwndPreviewClearButton = nullptr;
+      g_hwndPreviewUseWindowsDarkButton = nullptr;
+      g_hwndPreviewToggleTitlebarDarkButton = nullptr;
       g_hwndInspector = nullptr;
       g_inspectorTarget = nullptr;
       return 0;
