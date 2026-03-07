@@ -1,5 +1,5 @@
 REAPER UI Helper (Current Status)
-*Windows only*
+*Windows only* [tested on win 10 22H2 only]
 
 NOTE: Populated .\REAPER_SDK and .\WDL folders are expected in root folder.
 
